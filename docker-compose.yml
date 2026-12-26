@@ -1,0 +1,84 @@
+name: incident-lab
+
+x-service: &service
+  build: ./services
+  image: incident-lab-service
+  restart: unless-stopped
+  mem_limit: 300m
+
+x-telemetry: &telemetry
+  OTLP_TRACES_URL: http://jaeger:4318/v1/traces
+  OTLP_LOGS_URL: http://loki:3100/otlp/v1/logs
+
+# Ports are bound to localhost only: the admin endpoints have no authentication.
+services:
+  gateway:
+    <<: *service
+    command: ["uvicorn", "gateway:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+    environment: *telemetry
+    ports: ["127.0.0.1:8000:8000"]
+    depends_on: [orders, inventory]
+
+  orders:
+    <<: *service
+    command: ["uvicorn", "orders:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+    environment: *telemetry
+    ports: ["127.0.0.1:8001:8000"]
+    depends_on: [inventory, payments]
+
+  inventory:
+    <<: *service
+    command: ["uvicorn", "inventory:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+    environment:
+      <<: *telemetry
+      DATABASE_URL: postgresql://shop:${POSTGRES_PASSWORD:-shop}@postgres:5432/shop
+    ports: ["127.0.0.1:8002:8000"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  payments:
+    <<: *service
+    command: ["uvicorn", "payments:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+    environment: *telemetry
+    ports: ["127.0.0.1:8003:8000"]
+
+  loadgen:
+    <<: *service
+    command: ["python", "loadgen.py"]
+    mem_limit: 150m
+    depends_on: [gateway]
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: shop
+      POSTGRES_DB: shop
+      # Local lab only. The database port is not published to the host.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-shop}
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shop -d shop"]
+      interval: 3s
+      retries: 20
+    mem_limit: 300m
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/alerts.yml:/etc/prometheus/alerts.yml:ro
+    ports: ["127.0.0.1:9090:9090"]
+    mem_limit: 300m
+
+  loki:
+    image: grafana/loki:3.5.3
+    command: ["-config.file=/etc/loki/local-config.yaml"]
+    ports: ["127.0.0.1:3100:3100"]
+    mem_limit: 500m
+
+  jaeger:
+    image: jaegertracing/jaeger:2.9.0
+    ports: ["127.0.0.1:16686:16686"]
+    mem_limit: 500m
